@@ -300,8 +300,11 @@ __global__ void __launch_bounds__(kThreads)
     best[blockIdx.x] = static_cast<std::int32_t>(indices[0]);
 }
 
-/// One wave per head: lane l holds components l + 32 e, e < 4.
-__global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
+/// One wave per head: lane l holds components l + 32 e, e < 4. The rows of a
+/// tree are rotated for their depths and not for their slots.
+template<bool kTree>
+__device__ __forceinline__ void PrepareRow(PrepareArgs a,
+                                           std::uint64_t depths) {
   constexpr std::uint32_t kQuarters = kHeadDim / kLanes;
   const std::uint32_t row = blockIdx.x;
   const std::uint32_t lane = threadIdx.x % kLanes;
@@ -321,7 +324,12 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
       if (e < angles) {
         const std::uint32_t pair =
             a.interleaved_rope ? (lane + 32 * e) / 2 : lane + 32 * e;
-        const double turns = position * a.turns[pair];
+        const double turns =
+            (kTree
+                 ? a.first_position +
+                       (static_cast<std::uint32_t>(depths >> (4U * row)) & 15U)
+                 : position) *
+            a.turns[pair];
         sincospif(2.0F * static_cast<float>(turns - floor(turns)), &sine[e],
                   &cosine[e]);
       }
@@ -437,7 +445,33 @@ __global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
   }
 }
 
+__global__ void __launch_bounds__(kThreads) PrepareKernel(PrepareArgs a) {
+  PrepareRow<false>(a, 0);
+}
+
+__global__ void __launch_bounds__(kThreads)
+    PrepareTreeKernel(PrepareArgs a, std::uint64_t depths) {
+  PrepareRow<true>(a, depths);
+}
+
 }  // namespace
+
+TreeRows MakeTree(std::span<const std::uint8_t> parents) {
+  if (parents.empty() || parents.size() > TreeRows::kMaxRows)
+    throw std::invalid_argument("MakeTree: unsupported size");
+  TreeRows out{.rows = static_cast<std::uint32_t>(parents.size())};
+  for (std::uint32_t r = 1; r < out.rows; ++r) {
+    const std::uint32_t parent = parents[r];
+    if (parent >= r)
+      throw std::invalid_argument("MakeTree: a row before its parent");
+    const std::uint32_t depth = out.Depth(parent) + 1;
+    out.depths |= std::uint64_t{depth} << (4U * r);
+    out.path[r] = out.path[parent] | std::uint64_t{r} << (4U * depth);
+    if (depth > out.deepest)
+      out.deepest = depth;
+  }
+  return out;
+}
 
 void EmbedTokens(const DeviceTable& embedding, const std::int32_t* tokens,
                  float* x, std::uint32_t rows, float eps, hipStream_t stream,
@@ -497,6 +531,14 @@ void ArgmaxRows(const float* logits, std::int32_t* best, std::uint32_t rows,
 void PrepareAttention(const PrepareArgs& args, hipStream_t stream) {
   PrepareKernel<<<args.rows, kThreads, 0, stream>>>(args);
   CheckLaunch("PrepareAttention");
+}
+
+void PrepareTreeAttention(const PrepareArgs& args, const TreeRows& tree,
+                          hipStream_t stream) {
+  if (args.rows != tree.rows)
+    throw std::invalid_argument("PrepareTreeAttention: another tree");
+  PrepareTreeKernel<<<args.rows, kThreads, 0, stream>>>(args, tree.depths);
+  CheckLaunch("PrepareTreeAttention");
 }
 
 }  // namespace gufo::models::muse_glimmer::rocm

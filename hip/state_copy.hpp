@@ -30,6 +30,16 @@ void CopyStateOut(const StateRows& state, std::uint32_t first,
 void CopyStateIn(const StateRows& state, std::uint32_t first,
                  std::uint32_t rows, const void* in, hipStream_t stream);
 
+/// Moves the row at position first + from[i] to first + i, for ascending
+/// from[i] >= i. Bit i of `moves` tells whether they differ.
+struct PathMoves {
+  std::uint32_t first;
+  std::uint32_t moves;
+  std::uint64_t from;  ///< Four bits per i.
+};
+void MoveStateRows(const StateRows& state, const PathMoves& path,
+                   hipStream_t stream);
+
 }  // namespace gufo::models::muse_glimmer::rocm
 
 #endif  // GUFO_MODELS_MUSE_GLIMMER_HIP_STATE_COPY_HPP_

@@ -33,6 +33,13 @@
       "commands": ["serve", "bench", "prompt"],
       "providers": ["muse-glimmer"],
       "help": "Date the system prompt names, YYYY-MM-DD (default: today)"
+    },
+    {
+      "name": "--draft-tree",
+      "type": "boolean",
+      "commands": ["serve", "bench", "prompt"],
+      "providers": ["muse-glimmer"],
+      "help": "Draft trees instead of chains; replies are the same (default: true, INT4 only)"
     }
   ],
   "targets": {
@@ -47,6 +54,7 @@
     "muse_glimmer_output_stream_test": {"requires": ["testing"], "role": "test"},
     "muse_glimmer_tokenizer_test":  {"requires": ["testing"], "role": "test"},
     "muse_glimmer_config_test":     {"requires": ["testing"], "role": "test"},
+    "muse_glimmer_conversation_dates_test": {"requires": ["testing"], "role": "test"},
     "muse_glimmer_vision_test":     {"requires": ["testing"], "role": "test"},
     "muse_glimmer_vision_encoder_test": {"requires": ["hip", "testing"], "role": "test"},
     "muse_glimmer_vision_probe":    {"requires": ["hip", "testing"], "role": "test"},

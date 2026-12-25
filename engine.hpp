@@ -83,6 +83,9 @@ public:
   struct Sequence {
     Session* session;
     std::span<const std::int32_t> tokens;
+    /// When non-null, the tokens are the rows of this tree and not one after
+    /// another. KeepPaths must follow before the session's next forward.
+    const rocm::TreeRows* tree{nullptr};
   };
   /// Most tokens of one Verify. The wide products give a row the bits of the
   /// narrow ones.
@@ -94,6 +97,16 @@ public:
   /// Logits after token `row` of the last Verify, counting through all
   /// sequences.
   [[nodiscard]] std::span<const float> VerifiedLogits(std::size_t row) const;
+  /// The rows of a verified tree that a session at `first_position` before it
+  /// went through, from row 0 on.
+  struct KeptPath {
+    Session* session;
+    std::uint32_t first_position;
+    std::span<const std::uint32_t> rows;
+  };
+  /// Puts the paths' keys and values where decoding their tokens one at a time
+  /// would have.
+  void KeepPaths(std::span<const KeptPath> paths);
   /// Moves a session past the verified token of `row`, its next one.
   void Accept(Session& session, std::size_t row) const;
 

@@ -62,7 +62,58 @@ __global__ void __launch_bounds__(kThreads)
   }
 }
 
+/// One block per layer and KV head, keys then values. A thread moves its part
+/// of every row in ascending order: no row is written before it was read.
+__global__ void __launch_bounds__(kThreads)
+    MoveKernel(StateRows s, PathMoves path) {
+  const KvView view = s.layers[blockIdx.x / (2 * s.kv_heads)];
+  const std::uint32_t part = blockIdx.x % (2 * s.kv_heads);
+  const bool value = part >= s.kv_heads;
+  const std::uint32_t head = value ? part - s.kv_heads : part;
+  const auto slot = [&](std::uint32_t offset) {
+    const std::uint32_t position = path.first + offset;
+    return (std::size_t{position / kKeyTile % view.ring_tiles} * s.kv_heads +
+            head) *
+               kKeyTile +
+           position % kKeyTile;
+  };
+  const std::uint32_t t = threadIdx.x;
+  for (std::uint32_t left = path.moves; left != 0; left &= left - 1) {
+    const auto i = static_cast<std::uint32_t>(__builtin_ctz(left));
+    const std::size_t to = slot(i);
+    const std::size_t from =
+        slot(static_cast<std::uint32_t>(path.from >> (4U * i)) & 15U);
+    if (view.packed) {
+      constexpr std::uint32_t kWords = kHeadDim / 8;
+      auto* const codes =
+          reinterpret_cast<std::uint32_t*>(value ? view.v : view.k);
+      std::uint32_t* const meta = value ? view.v_meta : view.k_meta;
+      if (t < kWords)
+        codes[to * kWords + t] = codes[from * kWords + t];
+      else if (t < kWords + kKvGroups)
+        meta[to * kKvGroups + t - kWords] = meta[from * kKvGroups + t - kWords];
+    } else if (t < kHeadDim) {
+      const auto at = [&](std::size_t row) {
+        return value ? row / kKeyTile * (kKeyTile * kHeadDim) + t * kKeyTile +
+                           row % kKeyTile
+                     : row * kHeadDim + t;
+      };
+      std::uint16_t* const data = value ? view.v : view.k;
+      data[at(to)] = data[at(from)];
+    }
+  }
+}
+
 }  // namespace
+
+void MoveStateRows(const StateRows& state, const PathMoves& path,
+                   hipStream_t stream) {
+  if (path.moves == 0)
+    return;
+  MoveKernel<<<state.count * 2 * state.kv_heads, kThreads, 0, stream>>>(state,
+                                                                        path);
+  CheckLaunch("MoveStateRows");
+}
 
 void CopyStateOut(const StateRows& state, std::uint32_t first,
                   std::uint32_t rows, void* out, hipStream_t stream) {

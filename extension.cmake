@@ -6,6 +6,7 @@ gufo_extension_target(
   SOURCES
     chat_template.cpp
     config.cpp
+    conversation_dates.cpp
     draft_policy.cpp
     draft_weights.cpp
     output_stream.cpp
@@ -114,6 +115,7 @@ endfunction()
 
 _muse_glimmer_test(chat_template)
 _muse_glimmer_test(config)
+_muse_glimmer_test(conversation_dates)
 _muse_glimmer_test(draft_policy)
 _muse_glimmer_test(gguf gufo_muse_glimmer_reference)
 _muse_glimmer_test(output_stream)

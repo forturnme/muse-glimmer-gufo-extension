@@ -78,17 +78,27 @@ public:
     std::uint32_t rows;
     std::uint32_t first_position;
     std::span<const InputRows> inputs{};
+    /// When non-null, the rows are this tree and not one after another, and
+    /// KeepPath must follow before the next forward of the cache.
+    const TreeRows* tree{nullptr};
   };
   /// Called after each layer but the last, which may still be running. False
   /// abandons the forward.
   using Between = std::function<bool(std::uint32_t layer)>;
   /// Evaluates runs of different caches together; `tokens` concatenates
   /// theirs. False when `between` abandoned it: the runs' positions are then
-  /// partly written.
+  /// partly written. With `last_only`, no SelectLogits may follow: the last
+  /// layer then computes only the rows the logits need, and of the others just
+  /// their keys and values.
   bool Forward(std::span<const Run> runs, std::span<const std::int32_t> tokens,
-               std::uint32_t logit_rows, const Between& between = {});
+               std::uint32_t logit_rows, const Between& between = {},
+               bool last_only = false);
   /// Computes the logits of one row of the last Forward instead.
   void SelectLogits(std::uint32_t row);
+  /// Moves the keys and values of `kept`, a way through a tree evaluated at
+  /// `first_position` that begins with row 0, to consecutive positions.
+  void KeepPath(KvCache& cache, std::uint32_t first_position,
+                std::span<const std::uint32_t> kept);
   void Synchronize() const;
 
   /// Receives the residual rows [rows][hidden] after each layer of every
@@ -103,8 +113,10 @@ public:
   [[nodiscard]] std::vector<std::int32_t> ReadArgmax();
 
 private:
-  void Layer(std::span<const Run> runs, std::uint32_t index,
-             std::uint32_t rows);
+  /// Of the first `skip` rows, those of a single run, it stores only the keys
+  /// and values; the residuals of the others stay in their place.
+  void Layer(std::span<const Run> runs, std::uint32_t index, std::uint32_t rows,
+             std::uint32_t skip = 0);
   /// The same for a GGUF model: FP32 activations, no trained rounding.
   void LayerGguf(std::span<const Run> runs, std::uint32_t index,
                  std::uint32_t rows);

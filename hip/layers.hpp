@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include "hip/ggml_gemv.hpp"
 #include "hip/packed_gemv.hpp"
@@ -127,6 +128,33 @@ struct PrepareArgs {
 };
 void PrepareAttention(const PrepareArgs& args, hipStream_t stream);
 
+/// The rows of one forward as a tree: row r stands `depth` positions after row
+/// 0 and follows its ancestors, not the rows before it. Its key and value take
+/// the slot of position first + r, though it is rotated for first + depth.
+struct TreeRows {
+  static constexpr std::uint32_t kMaxRows = 16;
+  std::uint32_t rows{0};
+  std::uint32_t deepest{0};
+  std::uint64_t depths{0};  ///< Four bits per row.
+  /// Four bits per depth: the row there on the way to row r. Zero past it.
+  std::uint64_t path[kMaxRows]{};
+
+  [[nodiscard]] __host__ __device__ constexpr std::uint32_t Depth(
+      std::uint32_t row) const {
+    return static_cast<std::uint32_t>(depths >> (4U * row)) & 15U;
+  }
+  [[nodiscard]] __host__ __device__ constexpr std::uint32_t At(
+      std::uint32_t row, std::uint32_t depth) const {
+    return static_cast<std::uint32_t>(path[row] >> (4U * depth)) & 15U;
+  }
+};
+/// parents[r] < r is the row before row r; that of row 0 is not read. Throws
+/// std::invalid_argument on another order or size.
+[[nodiscard]] TreeRows MakeTree(std::span<const std::uint8_t> parents);
+/// PrepareAttention for the rows of a tree at args.first_position.
+void PrepareTreeAttention(const PrepareArgs& args, const TreeRows& tree,
+                          hipStream_t stream);
+
 /// How keys are split into partials: `near` positions each before position
 /// `near_keys`, a multiple of it, and `far` each from there on. `near` and
 /// `far` are multiples of 16. A key's partial depends on its position alone,
@@ -176,6 +204,11 @@ struct AttentionArgs {
 /// Up to kMaxGemvRows rows split their keys into partials, and a row's result
 /// does not depend on the batch. Longer batches take one pass per row.
 void Attention(const AttentionArgs& args, hipStream_t stream);
+/// Attention for the rows of a tree, whose keys and values
+/// PrepareTreeAttention stored. A row has the bits it has when its ancestors
+/// are evaluated one at a time.
+void TreeAttention(const AttentionArgs& args, const TreeRows& tree,
+                   hipStream_t stream);
 /// Enough for rows that read at most `max_keys` keys, at positions below it or,
 /// with a window, anywhere.
 [[nodiscard]] std::size_t AttentionPartialFloats(std::uint32_t kv_heads,

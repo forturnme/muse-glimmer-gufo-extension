@@ -60,6 +60,75 @@ extern const DraftCosts kGgufCosts;  ///< Unsloth's UD-IQ4_XS
     std::span<const DraftChain> chains, const DraftCalibration& calibration,
     std::size_t max_rows, const DraftCosts& costs = kInt4Costs);
 
+/// Drafts that branch, by row. Row 0 is the request's own token, and every
+/// other row follows its parent, a row before it.
+struct DraftTree {
+  std::vector<std::int32_t> tokens;
+  std::vector<std::uint8_t> parents;
+  std::vector<float> confidence;  ///< after the parent; 1 for row 0
+
+  [[nodiscard]] std::size_t rows() const { return tokens.size(); }
+  /// Whether each row follows the one before it.
+  [[nodiscard]] bool IsChain() const;
+};
+
+/// DraftCalibration for trees, whose drafts are less likely ones too: the
+/// bins below a half are half an octave wide.
+class TreeCalibration {
+public:
+  TreeCalibration();
+  [[nodiscard]] double Estimate(float confidence) const;
+  void Observe(float confidence, bool accepted);
+  /// Observes every draft after a row of `path`, the rows that were kept.
+  void Observe(const DraftTree& tree, std::span<const std::uint32_t> path);
+
+private:
+  static constexpr std::size_t kBins = 40;
+  [[nodiscard]] static std::size_t Bin(float confidence);
+  std::array<double, kBins> seen_{}, accepted_{};
+};
+
+/// Milliseconds of a step that verifies trees. Those of a forward are measured
+/// at three depths, between which they are interpolated.
+struct TreeCosts {
+  static constexpr std::size_t kDepths = 3;
+  std::array<double, kDepths> depth;
+  /// by all rows
+  std::array<std::array<double, 33>, kDepths> forward_ms;
+  /// what a tree adds to a chain, by its rows
+  std::array<std::array<double, 17>, kDepths> tree_ms;
+  std::array<double, 9> draft_ms;  ///< by sessions
+  /// The host's time beside the forward: of a step, and of each row's logits.
+  /// Sampling takes 0.07 ms for each token kept, which moves no maximum of
+  /// tokens per millisecond.
+  double host_ms, row_ms;
+
+  [[nodiscard]] double Forward(double position, std::size_t rows) const;
+  [[nodiscard]] double Tree(double position, std::size_t rows) const;
+};
+extern const TreeCosts kInt4TreeCosts;
+
+/// A lattice (see WalkLattice) to grow a tree from.
+struct TreeSource {
+  std::span<const std::int32_t> candidates;
+  std::span<const float> scores;
+  std::size_t drafts;    ///< most drafts one after another
+  std::size_t max_rows;  ///< most rows of the tree
+  float temperature;     ///< 0 for a greedy request
+  std::int32_t token;    ///< of row 0
+  std::uint32_t position;
+  const TreeCalibration* calibration;
+};
+/// Grows the sources' trees together, always by the draft most likely to be
+/// reached and accepted, up to `max_rows` rows in all, and keeps the rows that
+/// give the most tokens per millisecond. The forward also evaluates
+/// `other_rows` rows of `other_sessions` that did not draft. No row follows
+/// one whose scores are not all finite.
+[[nodiscard]] std::vector<DraftTree> GrowTrees(
+    std::span<const TreeSource> sources, std::size_t top_k,
+    std::size_t max_rows, std::size_t other_rows = 0,
+    std::size_t other_sessions = 0, const TreeCosts& costs = kInt4TreeCosts);
+
 /// Stops drafting for a request whose drafts do not pay for themselves, and
 /// tries again later.
 class DraftBackoff {

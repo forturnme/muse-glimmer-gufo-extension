@@ -1,8 +1,10 @@
 #include "draft_policy.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <vector>
 
 #include "check.hpp"
@@ -125,6 +127,94 @@ void TestWidths() {
   CHECK(rows(0.995F) > 28 && rows(0.05F) <= 16);
 }
 
+TreeSource Source(const TreeCalibration& calibration,
+                  std::span<const float> scores = kScores) {
+  return {.candidates = kCandidates,
+          .scores = scores,
+          .drafts = 2,
+          .max_rows = 16,
+          .temperature = 0.0F,
+          .token = 7,
+          .position = 100,
+          .calibration = &calibration};
+}
+
+void TestTrees() {
+  const TreeCalibration calibration;
+  // The likeliest drafts come first: 10 and its successor, then 11 and its.
+  const TreeSource source = Source(calibration);
+  const auto one = GrowTrees(std::span(&source, 1), 3, 16).front();
+  CHECK(one.rows() >= 5 && one.parents.size() == one.rows());
+  CHECK(std::ranges::equal(std::span(one.tokens).first(5),
+                           std::vector<std::int32_t>{7, 10, 21, 11, 20}));
+  CHECK(std::ranges::equal(std::span(one.parents).first(5),
+                           std::vector<std::uint8_t>{0, 0, 1, 0, 3}));
+  CHECK(!one.IsChain());
+  CHECK(std::fabs(one.confidence[1] - 0.7214F) < 1e-3F);
+  CHECK(one.confidence[2] > 0.99F);
+
+  // Limits: rows of a tree, of all, and drafts one after another.
+  TreeSource narrow = source;
+  narrow.max_rows = 3;
+  const auto chain = GrowTrees(std::span(&narrow, 1), 3, 16).front();
+  CHECK(chain.rows() == 3 && chain.IsChain());
+  CHECK(GrowTrees(std::span(&source, 1), 3, 2).front().rows() == 2);
+  narrow = source;
+  narrow.drafts = 0;
+  CHECK(GrowTrees(std::span(&narrow, 1), 3, 16).front().rows() == 1);
+  narrow.drafts = 1;
+  const auto star = GrowTrees(std::span(&narrow, 1), 3, 16).front();
+  CHECK(star.rows() == 4);
+  for (const auto parent : star.parents)
+    CHECK(parent == 0);
+
+  // Together, each tree is one of its own source, and the rows are shared.
+  std::vector<float> flat(kScores.size(), 0.0F);
+  const TreeSource two[] = {source, Source(calibration, flat)};
+  const auto both = GrowTrees(two, 3, 7);
+  CHECK(both.size() == 2 && both[0].rows() + both[1].rows() <= 7);
+  CHECK(both[0].rows() >= 3 && both[1].rows() >= 3);
+  CHECK(both[0].tokens[1] == 10 && both[0].tokens[2] == 21);
+
+  // No row follows scores that are not finite.
+  auto scores = kScores;
+  scores[9] = std::numeric_limits<float>::quiet_NaN();
+  const TreeSource broken = Source(calibration, scores);
+  const auto rest = GrowTrees(std::span(&broken, 1), 3, 16).front();
+  for (std::size_t i = 1; i < rest.rows(); ++i)
+    CHECK(rest.parents[i] == 0 || rest.tokens[rest.parents[i]] != 10);
+  scores.assign(scores.size(), std::numeric_limits<float>::infinity());
+  const TreeSource none = Source(calibration, scores);
+  CHECK(GrowTrees(std::span(&none, 1), 3, 16).front().rows() == 1);
+
+  // A forward that other sessions fill to 16 rows is not made longer for
+  // drafts that hardly add to it.
+  TreeCalibration doubtful;
+  for (int i = 0; i < 4000; ++i)
+    doubtful.Observe(1.0F / 3.0F, i % 20 == 0);
+  const TreeSource unsure = Source(doubtful, flat);
+  CHECK(GrowTrees(std::span(&unsure, 1), 3, 16, 0, 0).front().rows() > 1);
+  CHECK(GrowTrees(std::span(&unsure, 1), 3, 16, 15, 1).front().rows() == 1);
+
+  // Outcomes are observed at each row that was reached.
+  TreeCalibration learned;
+  const std::vector<std::uint32_t> path{0, 3};
+  for (int i = 0; i < 200; ++i)
+    learned.Observe(one, path);
+  CHECK(learned.Estimate(one.confidence[1]) < 0.1);
+  CHECK(learned.Estimate(one.confidence[3]) > 0.9);
+  CHECK(learned.Estimate(one.confidence[4]) < 0.1);
+  double last = 0.0;
+  for (const float c :
+       {0.0F, 1e-3F, 0.01F, 0.1F, 0.3F, 0.499F, 0.5F, 0.8F, 1.0F}) {
+    CHECK(calibration.Estimate(c) >= last);
+    last = calibration.Estimate(c);
+  }
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  learned.Observe(nan, true);
+  CHECK(learned.Estimate(nan) == 0.0);
+}
+
 void TestBackoff() {
   DraftBackoff backoff;
   for (int i = 0; i < 64; ++i) {  // pays
@@ -152,6 +242,7 @@ int main() {
   TestNonFinite();
   TestCoupled();
   TestWidths();
+  TestTrees();
   TestBackoff();
   return 0;
 }

@@ -13,6 +13,7 @@
 
 #include "check.hpp"
 #include "hip/layers.hpp"
+#include "tree_shapes.hpp"
 
 using namespace gufo::models::muse_glimmer;
 
@@ -297,6 +298,230 @@ void TestPackedInt4(std::mt19937& random) {
   }
 }
 
+/// Wide passes over a packed cache share tiles among 32 or 16 rows, depending
+/// on how many blocks fill the GPU. They must give the bits of the binary16
+/// path, which shares them among 8.
+void TestWidePacked(std::mt19937& random) {
+  constexpr std::uint32_t kTiles = 192;
+  constexpr std::uint32_t kPositions = kTiles * rocm::kKeyTile;
+  constexpr std::size_t kKvRow = std::size_t{kKvHeads} * rocm::kHeadDim;
+  constexpr std::size_t kQRow = kKvRow * rocm::kShare;
+  constexpr std::size_t kGroups =
+      std::size_t{kPositions} * kKvHeads * rocm::kKvGroups;
+  std::normal_distribution<float> normal;
+  const auto floats = [&](std::size_t count) {
+    std::vector<float> out(count);
+    for (float& value : out)
+      value = normal(random);
+    return out;
+  };
+  const Device<float> k_raw(floats(kPositions * kKvRow));
+  const Device<float> v_raw(floats(kPositions * kKvRow));
+  const Device<std::uint16_t> k_f16(
+      std::vector<std::uint16_t>(kPositions * kKvRow));
+  const Device<std::uint16_t> v_f16(
+      std::vector<std::uint16_t>(kPositions * kKvRow));
+  const Device<std::uint32_t> k_p4(std::vector<std::uint32_t>(kGroups * 4));
+  const Device<std::uint32_t> v_p4(std::vector<std::uint32_t>(kGroups * 4));
+  const Device<std::uint32_t> k_meta{std::vector<std::uint32_t>(kGroups)};
+  const Device<std::uint32_t> v_meta{std::vector<std::uint32_t>(kGroups)};
+  const rocm::KvView f16_view{
+      .k = k_f16.data, .v = v_f16.data, .ring_tiles = kTiles};
+  const rocm::KvView p4_view{.k = reinterpret_cast<std::uint16_t*>(k_p4.data),
+                             .v = reinterpret_cast<std::uint16_t*>(v_p4.data),
+                             .ring_tiles = kTiles,
+                             .k_meta = k_meta.data,
+                             .v_meta = v_meta.data,
+                             .packed = true};
+  for (const rocm::KvView& view : {f16_view, p4_view})
+    rocm::PrepareAttention({.q = nullptr,
+                            .k = k_raw.data,
+                            .v = v_raw.data,
+                            .q_out = nullptr,
+                            .cache = view,
+                            .rows = kPositions,
+                            .heads = 0,
+                            .kv_heads = kKvHeads,
+                            .first_position = 0,
+                            .eps = 1e-6F,
+                            .qk_scale = 1.0F,
+                            .q_gain = nullptr,
+                            .k_gain = nullptr,
+                            .turns = nullptr,
+                            .int4_kv = true},
+                           nullptr);
+  constexpr std::uint32_t kMostRows = 2048;
+  std::vector<std::uint16_t> q_host(kMostRows * kQRow);
+  for (auto& value : q_host)
+    value = Half(normal(random));
+  const Device<std::uint16_t> q(q_host);
+  const Device<float> gate(floats(kMostRows * kQRow));
+  for (const std::uint32_t rows : {17U, 33U, 64U, 320U, 352U, 1000U, 2048U}) {
+    for (const std::uint32_t first : {0U, 5U, 1000U}) {
+      const auto run = [&](const rocm::KvView& view) {
+        const Device<float> out(std::vector<float>(rows * kQRow, 0.0F));
+        rocm::Attention({.q = q.data,
+                         .gate = gate.data,
+                         .cache = view,
+                         .out = out.data,
+                         .partials = nullptr,
+                         .rows = rows,
+                         .kv_heads = kKvHeads,
+                         .first_position = first,
+                         .window = 0,
+                         .segments = rocm::kGlobalSegments},
+                        nullptr);
+        return out.Read();
+      };
+      const auto want = run(f16_view);
+      const auto got = run(p4_view);
+      const bool same =
+          std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) == 0;
+      if (!same)
+        std::fprintf(stderr, "wide packed: %u rows at %u differ\n", rows,
+                     first);
+      CHECK(same);
+    }
+  }
+}
+
+/// Every row of a tree has the bits it has when its ancestors come one after
+/// another: with a window over a ring and packed without one, across tiles and
+/// segments, and rotated.
+void TestTrees(std::mt19937& random) {
+  constexpr std::uint32_t kPositions = kRing * rocm::kKeyTile;
+  constexpr rocm::KeySegments kSplit{16, 32, 64};
+  constexpr std::size_t kKvRow = std::size_t{kKvHeads} * rocm::kHeadDim;
+  constexpr std::size_t kQRow = kKvRow * rocm::kShare;
+  constexpr std::size_t kGroups =
+      std::size_t{kPositions} * kKvHeads * rocm::kKvGroups;
+  constexpr std::uint32_t kMost = rocm::TreeRows::kMaxRows;
+  std::normal_distribution<float> normal;
+  const auto floats = [&](std::size_t count) {
+    std::vector<float> out(count);
+    for (float& value : out)
+      value = normal(random);
+    return out;
+  };
+  std::vector<double> turns_host(rocm::kHeadDim / 2);
+  for (std::size_t i = 0; i < turns_host.size(); ++i)
+    turns_host[i] = 0.3 / double(i + 1);
+  const Device<double> turns(turns_host);
+  const Device<float> partials(std::vector<float>(
+      rocm::AttentionPartialFloats(kKvHeads, kPositions, kSplit), 0.0F));
+  struct Cache {
+    Device<std::uint16_t> k{std::vector<std::uint16_t>(kPositions * kKvRow)};
+    Device<std::uint16_t> v{std::vector<std::uint16_t>(kPositions * kKvRow)};
+    Device<std::uint32_t> k_meta{std::vector<std::uint32_t>(kGroups)};
+    Device<std::uint32_t> v_meta{std::vector<std::uint32_t>(kGroups)};
+  };
+  for (const bool packed : {false, true}) {
+    const std::uint32_t window = packed ? 0 : kWindow;
+    const Cache caches[2];
+    const auto view = [&](const Cache& cache) {
+      return rocm::KvView{.k = cache.k.data,
+                          .v = cache.v.data,
+                          .ring_tiles = kRing,
+                          .k_meta = packed ? cache.k_meta.data : nullptr,
+                          .v_meta = packed ? cache.v_meta.data : nullptr,
+                          .packed = packed};
+    };
+    const std::uint32_t most = packed ? kPositions - kMost : 400;
+    const Device<float> past_k(floats(most * kKvRow));
+    const Device<float> past_v(floats(most * kKvRow));
+    const Device<std::uint16_t> half(std::vector<std::uint16_t>(kMost * kQRow));
+    const auto args = [&](const Cache& cache, const Device<float>& q,
+                          const Device<float>& k, const Device<float>& v,
+                          std::uint32_t row, std::uint32_t rows,
+                          std::uint32_t position) {
+      return rocm::PrepareArgs{.q = q.data + row * kQRow,
+                               .k = k.data + row * kKvRow,
+                               .v = v.data + row * kKvRow,
+                               .q_out = half.data,
+                               .cache = view(cache),
+                               .rows = rows,
+                               .heads = kKvHeads * rocm::kShare,
+                               .kv_heads = kKvHeads,
+                               .first_position = position,
+                               .eps = 1e-6F,
+                               .qk_scale = 8.0F,
+                               .q_gain = nullptr,
+                               .k_gain = nullptr,
+                               .turns = turns.data,
+                               .int4_kv = packed};
+    };
+    const auto fill = [&](std::uint32_t from, std::uint32_t to) {
+      for (const Cache& cache : caches) {
+        for (std::uint32_t at = from; at < to; at += 64) {
+          auto past = args(cache, past_k, past_k, past_v, 0,
+                           std::min(to - at, 64U), at);
+          past.q = nullptr;
+          past.q_out = nullptr;
+          past.heads = 0;
+          past.k = past_k.data + at * kKvRow;
+          past.v = past_v.data + at * kKvRow;
+          rocm::PrepareAttention(past, nullptr);
+        }
+      }
+    };
+    std::uint32_t cases = 0;
+    std::uint32_t filled = 0;
+    for (std::uint32_t first = 0; first <= most; first += 1 + random() % 5) {
+      // The trees before it wrote over up to 16 positions.
+      fill(filled > kMost ? filled - kMost : 0, first);
+      filled = first;
+      const std::uint32_t rows = 2 + random() % (kMost - 1);
+      const auto parents =
+          test::TreeShape(random() % test::kTreeShapes, rows, random);
+      const rocm::TreeRows tree = rocm::MakeTree(parents);
+      const Device<float> q(floats(rows * kQRow));
+      const Device<float> k(floats(rows * kKvRow));
+      const Device<float> v(floats(rows * kKvRow));
+      const Device<float> gate(floats(rows * kQRow));
+      const Device<float> out(std::vector<float>(rows * kQRow));
+      const auto attend = [&](const Cache& cache, std::uint32_t row,
+                              std::uint32_t count, std::uint32_t position) {
+        return rocm::AttentionArgs{.q = half.data,
+                                   .gate = gate.data + row * kQRow,
+                                   .cache = view(cache),
+                                   .out = out.data,
+                                   .partials = partials.data,
+                                   .rows = count,
+                                   .kv_heads = kKvHeads,
+                                   .first_position = position,
+                                   .window = window,
+                                   .segments = kSplit};
+      };
+      rocm::PrepareTreeAttention(args(caches[0], q, k, v, 0, rows, first), tree,
+                                 nullptr);
+      rocm::TreeAttention(attend(caches[0], 0, rows, first), tree, nullptr);
+      const auto got = out.Read();
+      for (std::uint32_t row = 0; row < rows; ++row) {
+        const auto path = test::TreePath(parents, row);
+        CHECK(path.size() == tree.Depth(row) + 1);
+        for (std::uint32_t d = 0; d < path.size(); ++d) {
+          CHECK(tree.At(row, d) == path[d]);
+          rocm::PrepareAttention(
+              args(caches[1], q, k, v, path[d], 1, first + d), nullptr);
+        }
+        rocm::Attention(attend(caches[1], row, 1, first + tree.Depth(row)),
+                        nullptr);
+        const auto want = out.Read();
+        const bool same = std::memcmp(&got[row * kQRow], want.data(),
+                                      kQRow * sizeof(float)) == 0;
+        if (!same)
+          std::fprintf(
+              stderr, "%s tree of %u at %u: row %u, depth %u differs\n",
+              packed ? "packed" : "window", rows, first, row, tree.Depth(row));
+        CHECK(same);
+        ++cases;
+      }
+    }
+    std::printf("%s: %u rows of trees as alone\n", packed ? "packed" : "window",
+                cases);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +530,8 @@ int main() {
     return 77;
   std::mt19937 random(5);
   TestPackedInt4(random);
+  TestWidePacked(random);
+  TestTrees(random);
   std::normal_distribution<float> normal;
   const auto halves = [&](std::size_t count, float size) {
     std::vector<std::uint16_t> out(count);

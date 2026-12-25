@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <numeric>
+#include <queue>
 #include <utility>
 
 namespace gufo::models::muse_glimmer {
@@ -27,6 +28,31 @@ const DraftCosts kGgufCosts{
                    90.3, 90.9, 91.1, 91.3, 91.6, 91.8, 92.0, 92.9, 93.1,
                    93.5, 93.7, 94.3, 94.6, 94.9, 95.3},
     .draft_ms = {0.0, 12.3, 13.8, 24.3, 26.2, 38.3, 40.5, 46.7, 47.7}};
+
+// Measured on a Radeon 8060S, the forwards as two chains from 17 rows on.
+const TreeCosts kInt4TreeCosts{
+    .depth = {2048.0, 35000.0, 133000.0},
+    .forward_ms =
+        {{{0.0,  66.2, 66.2, 66.3, 66.6, 66.9, 67.1, 67.2, 67.4, 68.2, 68.3,
+           68.4, 68.7, 69.1, 69.4, 69.3, 69.6, 89.9, 89.8, 89.8, 90.0, 90.2,
+           90.4, 90.6, 90.9, 91.4, 91.5, 91.7, 91.9, 92.0, 92.2, 92.5, 92.6},
+          {0.0,   67.7,  67.8,  68.1,  68.5,  69.4, 69.9, 70.1,  70.4,
+           72.4,  72.6,  72.5,  72.8,  73.8,  74.1, 74.0, 74.4,  96.5,
+           96.6,  96.8,  96.9,  97.7,  98.0,  98.1, 98.4, 100.2, 100.4,
+           100.7, 100.8, 101.5, 101.7, 102.0, 102.2},
+          {0.0,   73.2,  73.3,  73.7,  74.3,  76.6,  77.4,  77.8,  78.4,
+           82.9,  83.4,  83.6,  84.1,  87.0,  87.6,  87.8,  88.5,  115.5,
+           116.0, 116.3, 117.2, 119.7, 120.1, 120.7, 121.1, 125.7, 126.1,
+           126.6, 126.8, 129.6, 130.3, 130.7, 131.1}}},
+    .tree_ms = {{{0.0, 0.0, 0.2, 0.4, 0.3, 0.3, 0.4, 0.4, 0.4, 0.3, 0.3, 0.3,
+                  0.3, 0.3, 0.3, 0.3, 0.3},
+                 {0.0, 0.0, 0.7, 0.7, 0.7, 0.8, 0.9, 1.0, 1.0, 0.6, 0.6, 0.6,
+                  0.6, 0.6, 0.7, 0.7, 0.8},
+                 {0.0, 0.0, 0.8, 0.9, 0.9, 0.9, 1.2, 1.4, 1.6, 1.6, 2.0, 2.1,
+                  2.4, 1.4, 1.9, 2.1, 2.4}}},
+    .draft_ms = kInt4Costs.draft_ms,
+    .host_ms = 0.2,
+    .row_ms = 0.01};
 
 DraftChain WalkLattice(std::span<const std::int32_t> candidates,
                        std::span<const float> scores, std::size_t drafts,
@@ -150,6 +176,177 @@ std::vector<std::size_t> ChooseWidths(std::span<const DraftChain> chains,
     }
   }
   return best;
+}
+
+bool DraftTree::IsChain() const {
+  for (std::size_t i = 1; i < parents.size(); ++i) {
+    if (parents[i] + std::size_t{1} != i)
+      return false;
+  }
+  return true;
+}
+
+TreeCalibration::TreeCalibration() {
+  constexpr double kWeight = 16.0;
+  for (std::size_t b = 0; b < kBins; ++b) {
+    const double i = static_cast<double>(b);
+    const double middle =
+        b >= 20 ? 0.5 + (i - 19.5) / 40.0 : std::exp2((i - 19.5) / 2.0 - 1.0);
+    seen_[b] = kWeight;
+    accepted_[b] = kWeight * std::min(0.97, middle);
+  }
+}
+
+std::size_t TreeCalibration::Bin(float confidence) {
+  const double c = confidence;
+  if (c >= 0.5)
+    return std::min<std::size_t>(
+        39, 20 + static_cast<std::size_t>((c - 0.5) * 40.0));
+  const double halves = -2.0 * std::log2(2.0 * std::max(c, 1e-9));
+  return halves >= 19.0 ? 0 : 19 - static_cast<std::size_t>(halves);
+}
+
+double TreeCalibration::Estimate(float confidence) const {
+  if (!std::isfinite(confidence))
+    return 0.0;
+  const std::size_t b = Bin(confidence);
+  return accepted_[b] / seen_[b];
+}
+
+void TreeCalibration::Observe(float confidence, bool accepted) {
+  constexpr double kWindow = 4096.0;
+  if (!std::isfinite(confidence))
+    return;
+  const std::size_t b = Bin(confidence);
+  seen_[b] += 1.0;
+  accepted_[b] += accepted ? 1.0 : 0.0;
+  if (seen_[b] > kWindow) {
+    seen_[b] /= 2.0;
+    accepted_[b] /= 2.0;
+  }
+}
+
+void TreeCalibration::Observe(const DraftTree& tree,
+                              std::span<const std::uint32_t> path) {
+  for (std::size_t i = 0; i < path.size(); ++i) {
+    for (std::size_t row = path[i] + std::size_t{1}; row < tree.rows(); ++row) {
+      if (tree.parents[row] == path[i])
+        Observe(tree.confidence[row],
+                i + 1 < path.size() && path[i + 1] == row);
+    }
+  }
+}
+
+namespace {
+
+template<std::size_t N>
+double AtDepth(const std::array<double, TreeCosts::kDepths>& depth,
+               const std::array<std::array<double, N>, TreeCosts::kDepths>& ms,
+               double position, std::size_t rows) {
+  std::size_t i = 0;
+  while (i + 2 < depth.size() && depth[i + 1] < position)
+    ++i;
+  const double part =
+      std::clamp((position - depth[i]) / (depth[i + 1] - depth[i]), 0.0, 1.0);
+  return std::lerp(At(ms[i], rows), At(ms[i + 1], rows), part);
+}
+
+}  // namespace
+
+double TreeCosts::Forward(double position, std::size_t rows) const {
+  return AtDepth(depth, forward_ms, position, rows);
+}
+
+double TreeCosts::Tree(double position, std::size_t rows) const {
+  return AtDepth(depth, tree_ms, position, rows);
+}
+
+std::vector<DraftTree> GrowTrees(std::span<const TreeSource> sources,
+                                 std::size_t top_k, std::size_t max_rows,
+                                 std::size_t other_rows,
+                                 std::size_t other_sessions,
+                                 const TreeCosts& costs) {
+  struct Next {
+    double reach;
+    std::size_t source;
+    std::uint8_t parent;
+    std::size_t place;  ///< drafts before it
+    std::size_t candidate;
+    float confidence;
+    bool operator<(const Next& other) const { return reach < other.reach; }
+  };
+  std::vector<DraftTree> trees;
+  std::vector<double> extra(sources.size());
+  std::priority_queue<Next> open;
+  std::vector<double> p(top_k);
+  const auto expand = [&](std::size_t source, std::size_t row,
+                          std::size_t place, std::size_t previous,
+                          double reach) {
+    const TreeSource& s = sources[source];
+    if (place >= s.drafts)
+      return;
+    const auto scores =
+        s.scores.subspan((place * top_k + previous) * top_k, top_k);
+    const double temperature =
+        s.temperature > 0.0F ? double{s.temperature} : 1.0;
+    const double top = *std::ranges::max_element(scores);
+    double total = 0.0;
+    for (std::size_t i = 0; i < top_k; ++i)
+      total += p[i] = std::exp((scores[i] - top) / temperature);
+    if (!std::isfinite(top) || !std::isfinite(total))
+      return;
+    for (std::size_t i = 0; i < top_k; ++i) {
+      const auto confidence = static_cast<float>(p[i] / total);
+      if (confidence > 1e-4F)
+        open.push({reach * s.calibration->Estimate(confidence), source,
+                   static_cast<std::uint8_t>(row), place, i, confidence});
+    }
+  };
+  double depth = 0.0;
+  for (std::size_t i = 0; i < sources.size(); ++i) {
+    trees.push_back({{sources[i].token}, {0}, {1.0F}});
+    depth += double{sources[i].position} / static_cast<double>(sources.size());
+    expand(i, 0, 0, 0, 1.0);
+  }
+  std::size_t rows = sources.size();
+  auto expected = static_cast<double>(rows + other_sessions);
+  double tree_ms = 0.0;
+  const auto rate = [&] {
+    const std::size_t all = rows + other_rows;
+    return expected / (At(costs.draft_ms, sources.size()) + costs.host_ms +
+                       costs.row_ms * static_cast<double>(all) +
+                       costs.Forward(depth, all) + tree_ms);
+  };
+  std::vector<std::size_t> best(sources.size(), 1);
+  double best_rate = rate();
+  while (rows < max_rows && !open.empty()) {
+    const Next next = open.top();
+    open.pop();
+    const TreeSource& s = sources[next.source];
+    DraftTree& tree = trees[next.source];
+    if (tree.rows() >= s.max_rows)
+      continue;
+    const std::size_t row = tree.rows();
+    tree.tokens.push_back(s.candidates[next.place * top_k + next.candidate]);
+    tree.parents.push_back(next.parent);
+    tree.confidence.push_back(next.confidence);
+    ++rows;
+    expected += next.reach;
+    tree_ms -= extra[next.source];
+    tree_ms += extra[next.source] = costs.Tree(s.position, row + 1);
+    if (rate() > best_rate) {
+      best_rate = rate();
+      for (std::size_t i = 0; i < trees.size(); ++i)
+        best[i] = trees[i].rows();
+    }
+    expand(next.source, row, next.place + 1, next.candidate, next.reach);
+  }
+  for (std::size_t i = 0; i < trees.size(); ++i) {
+    trees[i].tokens.resize(best[i]);
+    trees[i].parents.resize(best[i]);
+    trees[i].confidence.resize(best[i]);
+  }
+  return trees;
 }
 
 bool DraftBackoff::Draft() {

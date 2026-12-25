@@ -20,6 +20,7 @@
 
 #include "cache_adapter.hpp"
 #include "chat_template.hpp"
+#include "conversation_dates.hpp"
 #include "draft_policy.hpp"
 #include "draft_weights.hpp"
 #include "engine.hpp"
@@ -146,7 +147,8 @@ public:
   /// `vision` is null for a model without an image encoder.
   Runner(std::shared_ptr<Engine> engine, std::unique_ptr<Tokenizer> tokenizer,
          std::unique_ptr<vision::Encoder> vision, cache::Identity identity,
-         bool durable, std::string model_id, std::string fixed_date)
+         bool durable, std::string model_id, std::string fixed_date,
+         std::filesystem::path dates_file, bool draft_trees)
       : engine_(std::move(engine)),
         vision_(std::move(vision)),
         tokenizer_(std::move(tokenizer)),
@@ -154,6 +156,8 @@ public:
         durable_(durable),
         model_id_(std::move(model_id)),
         fixed_date_(std::move(fixed_date)),
+        dates_(std::move(dates_file)),
+        draft_trees_(draft_trees),
         start_(Special("<|start|>")),
         message_(Special("<|message|>")),
         eom_(Special("<|eom|>")),
@@ -389,7 +393,12 @@ public:
     double checkpoint_ms = 0.0;
     Engine::PrefillControl control;
     if (s.prefill_yield_groups() > 1) {
-      control.groups = s.prefill_yield_groups();
+      // The host asks for one group per 512 tokens at most; between more of
+      // them the other sessions decode more often. A shorter pass gets fewer,
+      // as each adds a decode round to its prompt's time to first token.
+      const std::size_t pass = engine_->options().pass_rows;
+      control.groups = std::max(s.prefill_yield_groups(),
+                                (kLayerGroups * rows + pass - 1) / pass);
       control.yield = [&s] { s.YieldPrefill(); };
     }
     control.cancelled = s.cancelled;
@@ -533,7 +542,9 @@ private:
   [[nodiscard]] RenderedPrompt Render(const ext::ChatRequest& request) const {
     const auto tools = Tools(request);
     auto options = ResolveChatOptions(request.reasoning, !tools.empty());
-    options.current_date = fixed_date_.empty() ? Today() : fixed_date_;
+    options.current_date = fixed_date_.empty()
+                               ? dates_.For(request.messages, Today())
+                               : fixed_date_;
     options.response_schema = ResponseSchema(request.response_format_json,
                                              request.response_format_responses);
     return RenderChat(request.messages, tools, options);
@@ -693,6 +704,9 @@ private:
       sampling::SamplerState sampler;  ///< Past the step's tokens.
       std::vector<std::int32_t> tokens;
       DraftChain chain;
+      DraftTree tree;
+      rocm::TreeRows tree_rows{};
+      std::vector<std::uint32_t> path;  ///< The rows of `tokens` kept.
       std::size_t drafted{0};
       std::size_t lookup_start{0};
       std::size_t lookup_count{0};
@@ -787,7 +801,44 @@ private:
         requests.push_back({&lane.state->session(), lane.tokens.front()});
       }
     }
-    if (!requests.empty()) {
+    if (!requests.empty() && draft_trees_) {
+      engine_->Draft(requests);
+      std::vector<TreeSource> sources;
+      for (std::size_t i = 0; i < drafting.size(); ++i) {
+        const Lane& lane = *drafting[i];
+        const Session& session = lane.state->session();
+        const auto lattice = engine_->Lattice(i);
+        constexpr std::size_t k = rocm::kCandidates;
+        const std::size_t left =
+            engine_->options().max_context - session.position;
+        const std::size_t drafts = std::min<std::size_t>(
+            {Engine::kMaxDrafts, lane.decode->max_tokens - 1, left - 1});
+        const float temperature = lane.sampler.config().temperature;
+        sources.push_back(
+            {.candidates = {lattice.candidates, drafts * k},
+             .scores = {lattice.scores, drafts * k * k},
+             .drafts = drafts,
+             .max_rows = std::min<std::size_t>(Engine::kMaxSessionRows, left),
+             .temperature = temperature,
+             .token = lane.tokens.front(),
+             .position = session.position,
+             .calibration = &tree_calibration_[temperature > 0.0F ? 1 : 0]});
+      }
+      const std::size_t others = lanes.size() - drafting.size();
+      const std::size_t copied =
+          Engine::kMaxVerifyRows - lanes.size() - budget_rows;
+      auto trees =
+          GrowTrees(sources, rocm::kCandidates, budget_rows + drafting.size(),
+                    others + copied, others);
+      for (std::size_t i = 0; i < drafting.size(); ++i) {
+        Lane& lane = *drafting[i];
+        lane.tree = std::move(trees[i]);
+        lane.drafted = lane.tree.rows() - 1;
+        lane.tokens = lane.tree.tokens;
+        if (!lane.tree.IsChain())
+          lane.tree_rows = rocm::MakeTree(lane.tree.parents);
+      }
+    } else if (!requests.empty()) {
       engine_->Draft(requests);
       std::vector<DraftChain> chains;
       for (std::size_t i = 0; i < drafting.size(); ++i) {
@@ -821,18 +872,25 @@ private:
     std::vector<Engine::Sequence> sequences;
     std::size_t rows = 0;
     for (const Lane& lane : lanes) {
-      sequences.push_back({&lane.state->session(), lane.tokens});
+      sequences.push_back(
+          {&lane.state->session(), lane.tokens,
+           lane.tree_rows.rows != 0 ? &lane.tree_rows : nullptr});
       rows += lane.tokens.size();
     }
     engine_->Verify(sequences);
     std::size_t row = 0;
+    std::vector<Engine::KeptPath> paths;
     for (Lane& lane : lanes) {
+      const std::uint32_t first = lane.state->session().position;
       try {
-        KeepVerified(*lane.state, row, lane.tokens, lane.sampler, *lane.step);
+        KeepVerified(*lane.state, row, lane.tokens, lane.tree.parents,
+                     lane.sampler, *lane.step, &lane.path);
         lane.decode->sampler.get().CopyDrawStateFrom(lane.sampler);
       } catch (...) {
         lane.step->failure = std::current_exception();
       }
+      if (lane.tree_rows.rows != 0)
+        paths.push_back({&lane.state->session(), first, lane.path});
       row += lane.tokens.size();
       const std::size_t kept = lane.step->selections.size();
       if (lane.lookup_count > 0) {
@@ -843,18 +901,24 @@ private:
         lane.step->draft_accepted_tokens = kept - 1;
         continue;
       }
-      if (!lane.chain.tokens.empty())
+      if (!lane.chain.tokens.empty() || lane.tree.rows() != 0)
         lane.state->backoff.Observe(kept, drafting.size(), rows, Costs());
       if (lane.drafted == 0)
         continue;
       lane.step->draft_rounds = 1;
       lane.step->draft_tokens = lane.drafted;
       lane.step->draft_accepted_tokens = kept - 1;
-      auto& calibration =
-          calibration_[lane.sampler.config().temperature > 0.0F ? 1 : 0];
+      const std::size_t kind = lane.sampler.config().temperature > 0.0F ? 1 : 0;
+      if (lane.tree.rows() != 0) {
+        tree_calibration_[kind].Observe(lane.tree, lane.path);
+        continue;
+      }
+      auto& calibration = calibration_[kind];
       for (std::size_t i = 0; i < std::min(lane.drafted, kept); ++i)
         calibration.Observe(lane.chain.confidence[i], i + 1 < kept);
     }
+    if (!paths.empty())
+      engine_->KeepPaths(paths);
     return steps;
   }
 
@@ -885,21 +949,38 @@ private:
   }
 
   /// Moves the session past tokens[0], which `step` holds, and past each draft
-  /// after it that is what the sampler selects there.
+  /// after it that is what the sampler selects there. The tokens follow one
+  /// another, or their `parents` if those are given. `path` receives the rows
+  /// kept.
   void KeepVerified(State& state, std::size_t row,
                     std::span<const std::int32_t> tokens,
-                    sampling::SamplerState& sampler,
-                    ext::TextDecodeStep& step) const {
-    std::size_t accepted = 0;
+                    std::span<const std::uint8_t> parents,
+                    sampling::SamplerState& sampler, ext::TextDecodeStep& step,
+                    std::vector<std::uint32_t>* path) const {
+    /// The first row from `from` on that follows row `i`, and is `token` if
+    /// one is given; tokens.size() without one.
+    const auto child = [&](std::size_t i, std::size_t from,
+                           std::optional<std::int32_t> token) {
+      const std::size_t end =
+          parents.empty() ? std::min(i + 2, tokens.size()) : tokens.size();
+      for (; from < end; ++from) {
+        if ((parents.empty() || parents[from] == i) &&
+            (!token || tokens[from] == *token))
+          return from;
+      }
+      return tokens.size();
+    };
+    std::size_t i = 0;
     const auto finish = [&] {
-      const auto logits = engine_->VerifiedLogits(row + accepted);
+      const auto logits = engine_->VerifiedLogits(row + i);
       state.session().logits.assign(logits.begin(), logits.end());
     };
-    for (std::size_t i = 0;; ++i) {
-      accepted = i;
+    for (;;) {
+      path->push_back(static_cast<std::uint32_t>(i));
       ++state.session().position;
       Commit(state, static_cast<TokenId>(tokens[i]));
-      if (i + 1 == tokens.size()) {
+      const std::size_t first = child(i, i + 1, {});
+      if (first == tokens.size()) {
         finish();
         return;
       }
@@ -912,7 +993,9 @@ private:
         step.terminal_logprobs = std::move(selection.logprobs);
         return;
       }
-      if (static_cast<std::int32_t>(selection.token) != tokens[i + 1]) {
+      const std::size_t next =
+          child(i, first, static_cast<std::int32_t>(selection.token));
+      if (next == tokens.size()) {
         finish();
         // The next step selects it again, with the same draw.
         sampler.RestoreDrawState(draws);
@@ -920,6 +1003,7 @@ private:
       }
       sampler.Accept(selection.token);
       step.selections.push_back(std::move(selection));
+      i = next;
     }
   }
 
@@ -948,6 +1032,8 @@ private:
   bool durable_;
   std::string model_id_;
   std::string fixed_date_;  ///< --current-date; empty for the day's own
+  mutable ConversationDates dates_;  ///< Unused with a fixed date.
+  bool draft_trees_;
   TokenId start_, message_, eom_, eot_, end_of_text_;
   std::vector<TokenId> close_thought_, close_into_answer_;
   vision::ImageTokens image_tokens_;
@@ -955,6 +1041,7 @@ private:
   /// steps one at a time.
   mutable DraftCalibration calibration_[2] = {DraftCalibration(false),
                                               DraftCalibration(true)};
+  mutable TreeCalibration tree_calibration_[2];
 };
 
 /// Everything a checkpoint's meaning depends on. Without `artifact` it names
@@ -1055,6 +1142,8 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
         return fail("--current-date takes a date, YYYY-MM-DD");
       fixed_date = *date;
     }
+    const auto* trees =
+        ext::FindOption<bool>(options.provider_options, "--draft-tree");
     std::string why;
     std::unique_ptr<Tokenizer> tokenizer;
     if (!is_gguf) {
@@ -1109,6 +1198,11 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
       return fail("the model's context is " +
                   std::to_string(config.context_length) + " tokens");
     const bool durable = !options.disk_cache.directory.empty();
+    const std::filesystem::path dates_file =
+        durable && fixed_date.empty()
+            ? std::filesystem::path(options.disk_cache.directory) /
+                  "muse-glimmer-dates.txt"
+            : std::filesystem::path();
     const std::string artifact =
         durable ? ArtifactFingerprint(options) : std::string();
     std::unique_ptr<DraftWeights> draft_weights;
@@ -1131,10 +1225,12 @@ std::shared_ptr<ext::TextModelRunner> CreateMuseGlimmerRunner(
         std::make_shared<Engine>(std::move(model), std::move(draft),
                                  EngineOptions{.max_context = context});
     auto identity = Identity(*engine, artifact);
-    return std::make_shared<Runner>(std::move(engine), std::move(tokenizer),
-                                    std::move(vision), std::move(identity),
-                                    durable, std::move(model_id),
-                                    std::move(fixed_date));
+    const bool draft_trees =
+        config.qat_rounding && (trees == nullptr || *trees);
+    return std::make_shared<Runner>(
+        std::move(engine), std::move(tokenizer), std::move(vision),
+        std::move(identity), durable, std::move(model_id),
+        std::move(fixed_date), std::move(dates_file), draft_trees);
   } catch (const std::exception& exception) {
     return fail(exception.what());
   }

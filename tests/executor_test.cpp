@@ -11,6 +11,7 @@
 #include "check.hpp"
 #include "reference.hpp"
 #include "tiny_model.hpp"
+#include "tree_shapes.hpp"
 
 using namespace gufo::models::muse_glimmer;
 
@@ -112,5 +113,94 @@ int main() {
     CHECK(std::memcmp(again.data(), &decoded[565 * kVocab],
                       again.size() * sizeof(float)) == 0);
   }
+
+  // Trees: every row has the logits of its own way evaluated one token at a
+  // time, and after KeepPath the cache goes on as if only that way had been.
+  const auto trees = executor.CreateCache(kContext, &error);
+  const auto alone = executor.CreateCache(kContext, &error);
+  CHECK(trees && alone);
+  std::vector<std::int32_t> text;
+  const auto step = [&](rocm::KvCache& cache, std::int32_t token,
+                        std::uint32_t position) {
+    executor.Forward(cache, std::span(&token, 1), position, 1);
+    std::vector<float> logits;
+    executor.ReadLogits(&logits);
+    return logits;
+  };
+  std::uint32_t shape = 0;
+  while (text.size() + 17 <= kContext) {
+    const auto first = static_cast<std::uint32_t>(text.size());
+    const std::uint32_t rows = 2 + random() % 15;
+    const auto parents =
+        test::TreeShape(shape++ % test::kTreeShapes, rows, random);
+    const rocm::TreeRows tree = rocm::MakeTree(parents);
+    std::vector<std::int32_t> nodes(rows);
+    for (auto& token : nodes)
+      token = static_cast<std::int32_t>(random() % kVocab);
+    const rocm::Executor::Run pass{.cache = trees.get(),
+                                   .rows = rows,
+                                   .first_position = first,
+                                   .tree = &tree};
+    CHECK(executor.Forward(std::span(&pass, 1), nodes, rows));
+    std::vector<float> got;
+    executor.ReadLogits(&got);
+    for (std::uint32_t row = 0; row < rows; ++row) {
+      std::vector<float> want;
+      std::uint32_t at = first;
+      for (const std::uint32_t r : test::TreePath(parents, row))
+        want = step(*alone, nodes[r], at++);
+      const bool same = std::memcmp(&got[row * kVocab], want.data(),
+                                    kVocab * sizeof(float)) == 0;
+      if (!same)
+        std::fprintf(stderr, "tree of %u at %u: row %u differs\n", rows, first,
+                     row);
+      CHECK(same);
+    }
+    const auto kept = test::TreePath(parents, random() % rows);
+    executor.KeepPath(*trees, first, kept);
+    for (const std::uint32_t r : kept) {
+      (void)step(*alone, nodes[r], static_cast<std::uint32_t>(text.size()));
+      text.push_back(nodes[r]);
+    }
+    const auto next = static_cast<std::int32_t>(random() % kVocab);
+    const auto at = static_cast<std::uint32_t>(text.size());
+    const auto a = step(*trees, next, at);
+    const auto b = step(*alone, next, at);
+    CHECK(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
+    text.push_back(next);
+  }
+  std::printf("trees over %zu positions as one token at a time\n", text.size());
+
+  // A pass that only needs its last logits leaves the last layer's other rows
+  // out. Neither those logits nor any stored key or value may change.
+  rocm::Executor wide(*model, 256, 1, kContext);
+  const auto whole = wide.CreateCache(kContext, &error);
+  const auto fewer = wide.CreateCache(kContext, &error);
+  CHECK(whole && fewer);
+  const auto bytes = [](const rocm::KvCache& cache) {
+    std::vector<std::uint8_t> host(cache.bytes);
+    CHECK(hipMemcpy(host.data(), cache.allocation, host.size(),
+                    hipMemcpyDeviceToHost) == hipSuccess);
+    return host;
+  };
+  std::uint32_t at = 0;
+  for (const std::uint32_t rows : {128U, 129U, 200U, 40U, 103U}) {
+    std::vector<float> logits[2];
+    for (const bool last_only : {false, true}) {
+      const rocm::Executor::Run pass{.cache = (last_only ? fewer : whole).get(),
+                                     .rows = rows,
+                                     .first_position = at};
+      CHECK(wide.Forward(std::span(&pass, 1),
+                         std::span(tokens).subspan(at, rows), 1, {},
+                         last_only));
+      wide.ReadLogits(&logits[last_only ? 1 : 0]);
+    }
+    CHECK(logits[0].size() == kVocab);
+    CHECK(std::memcmp(logits[0].data(), logits[1].data(),
+                      logits[0].size() * sizeof(float)) == 0);
+    CHECK(bytes(*whole) == bytes(*fewer));
+    at += rows;
+  }
+  CHECK(at == tokens.size());
   return 0;
 }

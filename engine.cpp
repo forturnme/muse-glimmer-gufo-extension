@@ -72,7 +72,8 @@ bool Engine::Prefill(Session& session, std::span<const std::int32_t> tokens,
                                 .rows = rows,
                                 .first_position = start,
                                 .inputs = control.inputs};
-  if (!prefill_.Forward(std::span(&run, 1), tokens, 1, between))
+  if (!prefill_.Forward(std::span(&run, 1), tokens, 1, between,
+                        control.boundaries.empty()))
     return false;
   std::vector<float> last;
   prefill_.ReadLogits(&last);
@@ -107,18 +108,19 @@ void Engine::Decode(std::span<Session* const> sessions,
 void Engine::Verify(std::span<const Sequence> sequences) {
   std::vector<rocm::Executor::Run> runs;
   std::vector<std::int32_t> tokens;
-  for (const auto& [session, next] : sequences) {
+  for (const auto& [session, next, tree] : sequences) {
     if (next.empty() || next.size() > kMaxSessionRows ||
         next.size() > options_.max_context - session->position)
       throw std::invalid_argument("muse_glimmer: decode out of range");
     tokens.insert(tokens.end(), next.begin(), next.end());
     runs.push_back({.cache = session->cache.get(),
                     .rows = static_cast<std::uint32_t>(next.size()),
-                    .first_position = session->position});
+                    .first_position = session->position,
+                    .tree = tree});
   }
   if (tokens.empty() || tokens.size() > kMaxVerifyRows)
     throw std::invalid_argument("muse_glimmer: decode out of range");
-  for (const auto& [session, next] : sequences)
+  for (const auto& [session, next, tree] : sequences)
     Announce(*session, static_cast<std::uint32_t>(next.size()));
   (void)decode_.Forward(runs, tokens,
                         static_cast<std::uint32_t>(tokens.size()));
@@ -130,6 +132,12 @@ std::span<const float> Engine::VerifiedLogits(std::size_t row) const {
   if ((row + 1) * vocab > rows_.size())
     throw std::invalid_argument("muse_glimmer: no such row");
   return std::span(rows_).subspan(row * vocab, vocab);
+}
+
+void Engine::KeepPaths(std::span<const KeptPath> paths) {
+  for (const auto& path : paths)
+    decode_.KeepPath(*path.session->cache, path.first_position, path.rows);
+  decode_.Synchronize();
 }
 
 void Engine::Accept(Session& session, std::size_t row) const {

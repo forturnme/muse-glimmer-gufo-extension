@@ -5,6 +5,7 @@
 
 #include "hip/draft_layers.hpp"
 #include "hip/packed_gemm.hpp"
+#include "hip/state_copy.hpp"
 
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
@@ -274,7 +275,7 @@ void Executor::LayerGguf(std::span<const Run> runs, std::uint32_t index,
 }
 
 void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
-                     std::uint32_t rows) {
+                     std::uint32_t rows, std::uint32_t skip) {
   const Config& c = model_.config;
   if (!c.qat_rounding) {
     LayerGguf(runs, index, rows);
@@ -283,7 +284,36 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
   const DeviceLayer& w = model_.layers[index];
   const bool sliding = c.IsSliding(index);
   // act_ holds the normalized attention input.
-  Project({{w.q, q_}, {w.k, k_}, {w.v, v_}, {w.attn_gate, attn_gate_}}, act_,
+  DeviceActivations input = act_;
+  Run rest{};
+  if (skip != 0) {
+    rest = runs.front();
+    Project({{w.k, k_}, {w.v, v_}}, act_, skip, stream_);
+    PrepareAttention({.q = nullptr,
+                      .k = k_,
+                      .v = v_,
+                      .q_out = nullptr,
+                      .cache = rest.cache->layers[index],
+                      .rows = skip,
+                      .heads = 0,
+                      .kv_heads = c.num_kv_heads,
+                      .first_position = rest.first_position,
+                      .eps = c.rms_eps,
+                      .qk_scale = c.qk_scale,
+                      .q_gain = nullptr,
+                      .k_gain = nullptr,
+                      .turns = w.turns,
+                      .int4_kv = !sliding},
+                     stream_);
+    input.codes += std::size_t{skip} * (c.hidden_size / 4);
+    input.sums += std::size_t{skip} * (c.hidden_size / kGroupSize);
+    input.scale += skip;
+    rows -= skip;
+    rest.rows = rows;
+    rest.first_position += skip;
+    runs = std::span(&rest, 1);
+  }
+  Project({{w.q, q_}, {w.k, k_}, {w.v, v_}, {w.attn_gate, attn_gate_}}, input,
           rows, stream_);
   std::size_t row = 0;
   bool fused_quantize = c.num_kv_heads == 2;
@@ -294,46 +324,53 @@ void Executor::Layer(std::span<const Run> runs, std::uint32_t index,
   for (const Run& run : runs) {
     const KvView& view = run.cache->layers[index];
     std::uint16_t* const q = q_half_ + row * c.QDim();
-    PrepareAttention({.q = q_ + row * c.QDim(),
-                      .k = k_ + row * c.KvDim(),
-                      .v = v_ + row * c.KvDim(),
-                      .q_out = q,
-                      .cache = view,
-                      .rows = run.rows,
-                      .heads = c.num_heads,
-                      .kv_heads = c.num_kv_heads,
-                      .first_position = run.first_position,
-                      .eps = c.rms_eps,
-                      .qk_scale = c.qk_scale,
-                      .q_gain = nullptr,
-                      .k_gain = nullptr,
-                      .turns = w.turns,
-                      .int4_kv = !sliding},
-                     stream_);
+    const PrepareArgs prepare{.q = q_ + row * c.QDim(),
+                              .k = k_ + row * c.KvDim(),
+                              .v = v_ + row * c.KvDim(),
+                              .q_out = q,
+                              .cache = view,
+                              .rows = run.rows,
+                              .heads = c.num_heads,
+                              .kv_heads = c.num_kv_heads,
+                              .first_position = run.first_position,
+                              .eps = c.rms_eps,
+                              .qk_scale = c.qk_scale,
+                              .q_gain = nullptr,
+                              .k_gain = nullptr,
+                              .turns = w.turns,
+                              .int4_kv = !sliding};
+    if (run.tree != nullptr)
+      PrepareTreeAttention(prepare, *run.tree, stream_);
+    else
+      PrepareAttention(prepare, stream_);
     DeviceActivations run_act{};
     if (fused_quantize) {
       run_act = {.codes = act_.codes + row * (c.QDim() / 4),
                  .sums = act_.sums + row * (c.QDim() / kGroupSize),
                  .scale = act_.scale + row};
     }
-    Attention({.q = q,
-               .gate = attn_gate_ + row * c.QDim(),
-               .cache = view,
-               .out = attn_ + row * c.QDim(),
-               .partials = partials_,
-               .rows = run.rows,
-               .kv_heads = c.num_kv_heads,
-               .first_position = run.first_position,
-               .window = sliding ? c.sliding_window : 0,
-               .segments = sliding ? kSlidingSegments : kGlobalSegments,
-               .out_act = run_act},
-              stream_);
+    const AttentionArgs attend{
+        .q = q,
+        .gate = attn_gate_ + row * c.QDim(),
+        .cache = view,
+        .out = attn_ + row * c.QDim(),
+        .partials = partials_,
+        .rows = run.rows,
+        .kv_heads = c.num_kv_heads,
+        .first_position = run.first_position,
+        .window = sliding ? c.sliding_window : 0,
+        .segments = sliding ? kSlidingSegments : kGlobalSegments,
+        .out_act = run_act};
+    if (run.tree != nullptr)
+      TreeAttention(attend, *run.tree, stream_);
+    else
+      Attention(attend, stream_);
     row += run.rows;
   }
   if (!fused_quantize)
     QuantizeActivationRows(attn_, act_, rows, c.QDim(), stream_);
   Project({{w.o, hidden_}}, act_, rows, stream_);
-  AddNormArgs norm{.x = x_,
+  AddNormArgs norm{.x = x_ + std::size_t{skip} * c.hidden_size,
                    .add = hidden_,
                    .add_gain = w.post_attn_norm,
                    .add_eps = c.post_norm_eps,
@@ -389,22 +426,25 @@ void Executor::FuseDraft(std::span<const Run> runs, std::uint32_t index,
     const DraftLayer& w = draft_->layers[layer_idx];
     std::size_t row = 0;
     for (const Run& run : runs) {
-      PrepareAttention({.q = nullptr,
-                        .k = k_buf + row * kv_dim,
-                        .v = v_buf + row * kv_dim,
-                        .q_out = nullptr,
-                        .cache = run.cache->draft[layer_idx],
-                        .rows = run.rows,
-                        .heads = 0,
-                        .kv_heads = c.num_kv_heads,
-                        .first_position = run.first_position,
-                        .eps = c.rms_eps,
-                        .qk_scale = 1.0F,
-                        .q_gain = nullptr,
-                        .k_gain = w.k_norm,
-                        .turns = draft_->turns,
-                        .int4_kv = false},
-                       stream_);
+      const PrepareArgs prepare{.q = nullptr,
+                                .k = k_buf + row * kv_dim,
+                                .v = v_buf + row * kv_dim,
+                                .q_out = nullptr,
+                                .cache = run.cache->draft[layer_idx],
+                                .rows = run.rows,
+                                .heads = 0,
+                                .kv_heads = c.num_kv_heads,
+                                .first_position = run.first_position,
+                                .eps = c.rms_eps,
+                                .qk_scale = 1.0F,
+                                .q_gain = nullptr,
+                                .k_gain = w.k_norm,
+                                .turns = draft_->turns,
+                                .int4_kv = false};
+      if (run.tree != nullptr)
+        PrepareTreeAttention(prepare, *run.tree, stream_);
+      else
+        PrepareAttention(prepare, stream_);
       row += run.rows;
     }
   };
@@ -451,7 +491,8 @@ void Executor::Forward(KvCache& cache, std::span<const std::int32_t> tokens,
 
 bool Executor::Forward(std::span<const Run> runs,
                        std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows, const Between& between) {
+                       std::uint32_t logit_rows, const Between& between,
+                       bool last_only) {
   const Config& c = model_.config;
   const auto rows = static_cast<std::uint32_t>(tokens.size());
   if (tokens.empty() || tokens.size() > max_rows_ || logit_rows > rows ||
@@ -462,6 +503,8 @@ bool Executor::Forward(std::span<const Run> runs,
     if (run.rows == 0 || run.first_position > run.cache->max_context ||
         run.rows > run.cache->max_context - run.first_position)
       throw std::invalid_argument("muse_glimmer: run out of range");
+    if (run.tree != nullptr && (run.tree->rows != run.rows || !c.qat_rounding))
+      throw std::invalid_argument("muse_glimmer: unsupported tree");
     for (const InputRows& input : run.inputs) {
       if (input.row > run.rows || input.count > run.rows - input.row)
         throw std::invalid_argument("muse_glimmer: input rows out of range");
@@ -504,8 +547,23 @@ bool Executor::Forward(std::span<const Run> runs,
                    .out_float = c.qat_rounding ? nullptr : xn_,
                    .out_q8 = c.qat_rounding ? Q8Activations{} : q8_act_},
                   stream_);
+  // The rows kept are more than kMaxGemvRows, so that they take the kernels
+  // of the whole pass and have its bits. A tap, or a drafter that reads the
+  // last layer, needs every row.
+  constexpr std::uint32_t kKept = 32;
+  static_assert(kKept > kMaxGemvRows);
+  const bool every_row =
+      tap_ ||
+      (draft_ != nullptr &&
+       std::ranges::find(draft_->config.target_layers, c.num_layers - 1) !=
+           draft_->config.target_layers.end());
+  const std::uint32_t kept = std::max(logit_rows, kKept);
+  const std::uint32_t skip = last_only && c.qat_rounding && !every_row &&
+                                     runs.size() == 1 && rows >= 4 * kept
+                                 ? rows - kept
+                                 : 0;
   for (std::uint32_t i = 0; i < c.num_layers; ++i) {
-    Layer(runs, i, rows);
+    Layer(runs, i, rows, i + 1 == c.num_layers ? skip : 0);
     if (draft_ != nullptr)
       FuseDraft(runs, i, rows);
     if (tap_)
@@ -515,9 +573,34 @@ bool Executor::Forward(std::span<const Run> runs,
       return false;
     }
   }
-  last_rows_ = rows;
-  Logits(rows - logit_rows, logit_rows);
+  last_rows_ = skip == 0 ? rows : 0;
+  Logits(rows - skip - logit_rows, logit_rows);
   return true;
+}
+
+void Executor::KeepPath(KvCache& cache, std::uint32_t first_position,
+                        std::span<const std::uint32_t> kept) {
+  if (kept.size() > TreeRows::kMaxRows)
+    throw std::invalid_argument("muse_glimmer: path out of range");
+  PathMoves path{.first = first_position, .moves = 0, .from = 0};
+  for (std::uint32_t i = 0; i < kept.size(); ++i) {
+    if (kept[i] >= TreeRows::kMaxRows ||
+        (i == 0 ? kept[i] != 0 : kept[i] <= kept[i - 1]))
+      throw std::invalid_argument("muse_glimmer: not a path");
+    path.from |= std::uint64_t{kept[i]} << (4U * i);
+    if (kept[i] != i)
+      path.moves |= 1U << i;
+  }
+  const auto move = [&](std::span<const KvView> layers,
+                        std::uint32_t kv_heads) {
+    StateRows state{.count = static_cast<std::uint32_t>(layers.size()),
+                    .kv_heads = kv_heads};
+    std::ranges::copy(layers, state.layers);
+    MoveStateRows(state, path, stream_);
+  };
+  move(cache.layers, model_.config.num_kv_heads);
+  if (draft_ != nullptr)
+    move(cache.draft, draft_->config.num_kv_heads);
 }
 
 void Executor::SelectLogits(std::uint32_t row) {

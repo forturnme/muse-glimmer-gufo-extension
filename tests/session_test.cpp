@@ -9,6 +9,7 @@
 #include <fstream>
 #include <gufo/ext/transfer_pool.hpp>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -19,6 +20,7 @@
 #include "reference.hpp"
 #include "runner.hpp"
 #include "tiny_model.hpp"
+#include "tree_shapes.hpp"
 
 using namespace gufo::models::muse_glimmer;
 namespace cache = gufo::cache;
@@ -347,6 +349,86 @@ void Run(const test::TinyModel& files, const test::TinyDraft* draft_files) {
     for (std::size_t t = 0; t < kEach; ++t)
       CHECK(std::ranges::equal(engine->VerifiedLogits(i * kEach + t),
                                std::span(turns[i]).subspan(t * vocab, vocab)));
+  }
+
+  // Trees and chains of several sessions in one Verify have the logits of
+  // decoding each row's way alone, and the kept way leaves the same state,
+  // also where the ring wraps and into the next checkpoint.
+  std::mt19937 random(5);
+  const std::uint32_t ring = engine->RingRows();
+  cache::Slot* const slots[] = {source.get(), target.get(), third.get()};
+  for (int round = 0; round < 24; ++round) {
+    const std::size_t lanes = 1 + round % 3;
+    std::vector<Checkpoint> before(lanes);
+    std::vector<std::vector<std::int32_t>> rows(lanes);
+    std::vector<std::vector<std::uint8_t>> parents(lanes);
+    std::vector<rocm::TreeRows> trees(lanes);
+    std::vector<Engine::Sequence> all;
+    for (std::size_t i = 0; i < lanes; ++i) {
+      CHECK(adapter.Invalidate(*slots[i]));
+      prefill(*slots[i], round % 4 == 3 ? 2 * ring - 1 - random() % 14
+                                        : 1 + random() % 560);
+      before[i] = copies.Capture(*slots[i], 64, true);
+      const std::uint32_t count = 2 + random() % (lanes == 1 ? 15 : 9);
+      // Shape 0 is a chain; the first of several is given as one.
+      const bool chain = lanes > 1 && i == 0 && round % 2 == 0;
+      parents[i] = test::TreeShape(
+          chain ? 0 : std::uint32_t(round) % test::kTreeShapes, count, random);
+      rows[i].resize(count);
+      for (auto& token : rows[i])
+        token = std::int32_t(random() % 16);
+      trees[i] = rocm::MakeTree(parents[i]);
+      all.push_back(
+          {&session(*slots[i]), rows[i], chain ? nullptr : &trees[i]});
+    }
+    engine->Verify(all);
+    std::vector<std::vector<float>> got;
+    std::size_t total = 0;
+    for (const auto& some : rows)
+      total += some.size();
+    for (std::size_t r = 0; r < total; ++r) {
+      const auto logits = engine->VerifiedLogits(r);
+      got.emplace_back(logits.begin(), logits.end());
+    }
+    std::vector<std::vector<std::uint32_t>> kept(lanes);
+    std::vector<Engine::KeptPath> paths;
+    std::size_t first = 0;
+    for (std::size_t i = 0; i < lanes; first += rows[i++].size()) {
+      kept[i] =
+          test::TreePath(parents[i], std::uint32_t(random() % rows[i].size()));
+      Session& s = session(*slots[i]);
+      if (all[i].tree != nullptr)
+        paths.push_back({&s, s.position, kept[i]});
+      for (const std::uint32_t row : kept[i])
+        engine->Accept(s, first + row);
+    }
+    engine->KeepPaths(paths);
+    first = 0;
+    const auto alone = adapter.CreateSlot(guard);
+    for (std::size_t i = 0; i < lanes; first += rows[i++].size()) {
+      Session* s = &session(*alone);
+      const auto follow = [&](const std::vector<std::uint32_t>& path) {
+        copies.Restore(*alone, before[i], 64);
+        s = &session(*alone);
+        for (const std::uint32_t row : path) {
+          engine->Decode(std::span(&s, 1), std::span(&rows[i][row], 1));
+          CHECK(s->logits == got[first + row]);
+        }
+      };
+      for (std::uint32_t row = 0; row < rows[i].size(); ++row)
+        follow(test::TreePath(parents[i], row));
+      follow(kept[i]);
+      CHECK(copies.Capture(*slots[i], 64, true).bytes ==
+            copies.Capture(*alone, 64, true).bytes);
+      if (engine->has_drafter()) {
+        const Engine::DraftRequest both[] = {{&session(*slots[i]), 3}, {s, 3}};
+        engine->Draft(both);
+        constexpr std::size_t k = rocm::kCandidates;
+        CHECK(std::memcmp(engine->Lattice(0).scores, engine->Lattice(1).scores,
+                          Engine::kMaxDrafts * k * k * sizeof(float)) == 0);
+      }
+      CHECK(decode(*slots[i], 3) == decode(*alone, 3));
+    }
   }
 
   // Verifying several tokens equals decoding them, and drafting and rejected
