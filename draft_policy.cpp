@@ -305,7 +305,8 @@ std::vector<DraftTree> GrowTrees(std::span<const TreeSource> sources,
   double depth = 0.0;
   for (std::size_t i = 0; i < sources.size(); ++i) {
     trees.push_back({{sources[i].token}, {0}, {1.0F}});
-    depth += double{sources[i].position} / static_cast<double>(sources.size());
+    depth += static_cast<double>(sources[i].position) /
+             static_cast<double>(sources.size());
     expand(i, 0, 0, 0, 1.0);
   }
   std::size_t rows = sources.size();

@@ -2,6 +2,8 @@
 #include "hip/device.hip.hpp"
 #include "hip/layers.hpp"
 
+#include <algorithm>
+
 namespace gufo::models::muse_glimmer::rocm {
 namespace {
 
@@ -848,7 +850,7 @@ std::uint32_t Processors() {
                               hipDeviceAttributeMultiprocessorCount,
                               device) != hipSuccess)
       processors = 0;
-    return static_cast<std::uint32_t>(max(processors, 1));
+    return static_cast<std::uint32_t>(std::max(processors, 1));
   }();
   return count;
 }
